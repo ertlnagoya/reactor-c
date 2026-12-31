@@ -73,6 +73,8 @@ typedef struct {
 
 bool ms_init(const char* config_path);
 void ms_register_worker(const ms_worker_info_t* info);
+/** Called by each worker thread before its first reaction: sets its priority early (LF_MS_RT_HC_PRIO). */
+void ms_worker_start(int env_id);
 void ms_report(const ms_report_t* report);
 void ms_shutdown(void);
 /** Stops the program when two different reactions have the same stable key (link active only). */

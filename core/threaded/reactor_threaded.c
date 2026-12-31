@@ -802,6 +802,52 @@ static void _lf_initialize_start_tag(environment_t* env) {
   env->execution_started = true;
 }
 
+#ifndef FEDERATED
+// LF_START_AFTER_INIT_US=<margin in us>: choose the start time when every environment is about to start (physical time plus the
+// margin) and let every worker wait for it. By default the start time is read before the environments, MS and the threads
+// are set up, so the time of that work is the lag of tag (0,0). A federation already does this (_lf_initialize_start_tag).
+static interval_t start_margin = -1; // ns, negative: off
+static lf_cond_t start_chosen;
+static int start_arrived = 0;
+
+/** Read the setting. Called once, before the environment threads are created and after global_mutex is initialized. */
+static void start_after_init_setup(void) {
+  const char* e = getenv("LF_START_AFTER_INIT_US");
+  if (e == NULL || e[0] == '\0') return;
+  char* end = NULL;
+  const long long us = strtoll(e, &end, 10);
+  if (*end != '\0' || us < 0 || us > 10000000LL) {
+    lf_print_warning("LF_START_AFTER_INIT_US=%s is ignored (0 to 10000000)", e);
+    return;
+  }
+  start_margin = USEC(us);
+  LF_COND_INIT(&start_chosen, &global_mutex);
+}
+
+/** The thread of each environment comes here first. The last one chooses the start time. */
+static void start_after_init_barrier(void) {
+  if (start_margin < 0) return;
+  environment_t* envs;
+  const int num_envs = _lf_get_environments(&envs);
+  LF_MUTEX_LOCK(&global_mutex);
+  if (++start_arrived == num_envs) {
+    start_time = lf_time_physical() + start_margin;
+    lf_tracing_set_start_time(start_time);
+    lf_cond_broadcast(&start_chosen);
+  } else {
+    while (start_arrived < num_envs) lf_cond_wait(&start_chosen);
+  }
+  LF_MUTEX_UNLOCK(&global_mutex);
+}
+
+/** Each worker waits here for the start time that the barrier chose. */
+static void start_after_init_wait(void) {
+  if (start_margin < 0) return;
+  interval_t left;
+  while ((left = start_time - lf_time_physical()) > 0) lf_sleep(left);
+}
+#endif // FEDERATED
+
 /** For logging and debugging, each worker thread is numbered. */
 int worker_thread_count = 0;
 
@@ -1187,6 +1233,10 @@ static void _lf_worker_do_work(environment_t* env, int worker_number) {
 
   // Release mutex and start working.
   LF_MUTEX_UNLOCK(&env->mutex);
+  ms_worker_start(env->id);
+#ifndef FEDERATED
+  start_after_init_wait();
+#endif
   _lf_worker_do_work(env, worker_number);
   LF_MUTEX_LOCK(&env->mutex);
 
@@ -1275,6 +1325,9 @@ static void determine_number_of_workers(void) {
  */
 static void* initialize_environments(void* arg) {
   environment_t* env = (environment_t*)arg;
+#ifndef FEDERATED
+  start_after_init_barrier();
+#endif
 
   // Initialize the watchdogs on this environment.
   _lf_initialize_watchdogs(env);
@@ -1425,6 +1478,10 @@ int lf_reactor_c_main(int argc, const char* argv[]) {
 
 #if defined LF_ENCLAVES
   initialize_local_rti(envs, num_envs);
+#endif
+
+#ifndef FEDERATED
+  start_after_init_setup();
 #endif
 
   // Do environment-specific setup. Except for environment 0, this will be done

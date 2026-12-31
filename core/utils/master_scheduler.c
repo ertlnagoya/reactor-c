@@ -233,6 +233,9 @@ static int64_t _ms_env_lc_used_in_window[MS_MAX_ENVS] = {0};
 //    replaced one has a C record and no M record.
 //      E,<count of D>,<count of X>,<seq of a command never applied, or -1>
 //    A record without the final E line is incomplete and replay refuses it.
+//    The lines go to a ring in memory, and a thread at normal priority writes them to the file, so no
+//    thread writes to the disk while it holds _ms_lock. When the ring is full, the line is dropped and
+//    counted, and the record gets no E line. LF_MS_REC_ASYNC=0: the caller writes, as before 2026-12-26.
 //  - LF_MS_REPLAY_D: shed exactly the D records, ignoring pressure and budget. A
 //    violation cannot be reproduced, only detected: the summary has ok=0 when the
 //    violations or the sheds of the replay differ from the record.
@@ -333,6 +336,68 @@ static bool _ms_replay_force_x = false;  // LF_MS_REPLAY_X=1
 static FILE* _ms_decision_log = NULL;
 typedef void (*ms_record_sink_t)(const char* line);
 static ms_record_sink_t _ms_record_sink = NULL;
+// The writer of the decision record (LF_MS_REC_ASYNC, on by default). Before, the caller wrote about every 4 KB of
+// record to the file while it held _ms_lock (glibc ignores the size given to setvbuf when the buffer is NULL), and an
+// HC worker that needed _ms_lock waited for the disk. Priority inheritance does not shorten a wait for I/O.
+// The producers are serialized by _ms_lock, so the ring has one producer at a time. The producer never waits.
+#ifndef MS_REC_RING_BYTES
+#define MS_REC_RING_BYTES (1u << 22)  // a power of two
+#endif
+static char* _ms_rec_ring = NULL;
+static unsigned _ms_rec_head = 0;  // bytes put, written by the producer after a whole line
+static unsigned _ms_rec_tail = 0;  // bytes written to the file, written by the writer thread
+static unsigned _ms_rec_max = 0;
+static unsigned long _ms_rec_lost = 0;  // lines dropped because the ring was full
+static int _ms_rec_stop = 0;
+static pthread_t _ms_rec_thread;
+static void _ms_rec_put(const char* line, unsigned n) {
+  const unsigned h = _ms_rec_head, at = h % MS_REC_RING_BYTES;
+  const unsigned used = h - __atomic_load_n(&_ms_rec_tail, __ATOMIC_ACQUIRE);
+  if (n > MS_REC_RING_BYTES - used) {
+    _ms_rec_lost++;
+    return;
+  }
+  const unsigned first = n < MS_REC_RING_BYTES - at ? n : MS_REC_RING_BYTES - at;
+  memcpy(_ms_rec_ring + at, line, first);
+  memcpy(_ms_rec_ring, line + first, n - first);
+  if (used + n > _ms_rec_max) _ms_rec_max = used + n;
+  __atomic_store_n(&_ms_rec_head, h + n, __ATOMIC_RELEASE);
+}
+static void* _ms_rec_main(void* arg) {
+  FILE* f = (FILE*)arg;
+  for (;;) {
+    // Read the stop flag first: everything put before the stop is then seen below.
+    const int stop = __atomic_load_n(&_ms_rec_stop, __ATOMIC_ACQUIRE);
+    const unsigned h = __atomic_load_n(&_ms_rec_head, __ATOMIC_ACQUIRE);
+    unsigned t = _ms_rec_tail;
+    const bool any = t != h;
+    while (t != h) {
+      const unsigned at = t % MS_REC_RING_BYTES;
+      const unsigned n = h - t < MS_REC_RING_BYTES - at ? h - t : MS_REC_RING_BYTES - at;
+      fwrite(_ms_rec_ring + at, 1, n, f);  // an error stays in ferror(f) and is reported at the end
+      __atomic_store_n(&_ms_rec_tail, t += n, __ATOMIC_RELEASE);
+    }
+    if (any) fflush(f);  // a killed program loses only the lines of the last few ms
+    if (stop) return NULL;
+    const struct timespec d = {0, 5000000};
+    nanosleep(&d, NULL);
+  }
+}
+static bool _ms_rec_start(FILE* f) {
+  _ms_rec_ring = malloc(MS_REC_RING_BYTES);
+  if (_ms_rec_ring == NULL) return false;
+  memset(_ms_rec_ring, 0, MS_REC_RING_BYTES);  // every page is there before the run
+  pthread_attr_t a;
+  pthread_attr_init(&a);
+  pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);  // SCHED_OTHER, also under a real-time parent
+  const bool ok = pthread_create(&_ms_rec_thread, &a, _ms_rec_main, f) == 0;
+  pthread_attr_destroy(&a);
+  if (!ok) {
+    free(_ms_rec_ring);
+    _ms_rec_ring = NULL;
+  }
+  return ok;
+}
 // One line of the decision record, to the file and the sink. Caller holds _ms_lock (or runs alone).
 static void _ms_rec(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void _ms_rec(const char* fmt, ...) {
@@ -343,7 +408,11 @@ static void _ms_rec(const char* fmt, ...) {
   va_end(ap);
   if (n < 0) return;
   if ((size_t)n >= sizeof(line)) line[sizeof(line) - 2] = '\n';  // truncated: keep one record per line
-  if (_ms_decision_log != NULL) fputs(line, _ms_decision_log);
+  if (_ms_rec_ring != NULL) {
+    _ms_rec_put(line, (unsigned)strlen(line));
+  } else if (_ms_decision_log != NULL) {
+    fputs(line, _ms_decision_log);
+  }
   if (_ms_record_sink != NULL) {
     size_t len = strlen(line);
     if (len > 0 && line[len - 1] == '\n') line[len - 1] = '\0';
@@ -431,6 +500,9 @@ static bool _ms_env_outside_link(int env_id) {
 // at priority p, and every LC reaction in SCHED_OTHER, switching at the start of a reaction when the class changes.
 // LC reactions thus never run at a real-time priority, whichever worker takes them (the worker partition of
 // LF_MS_WORKER_PARTITION_ENABLE only steers the pick and lets an HC worker run LC). Needs CAP_SYS_NICE (sudo).
+// A worker of an environment for which the policy names no LC reaction (e.g. the HC enclave) gets the priority when its
+// thread starts (ms_worker_start). Before 2026-12-26 it got it at its first reaction, so a worker that had not run one yet
+// woke up in SCHED_OTHER and waited for the core behind normal threads in the first cycles. LF_MS_RT_HC_EARLY=0: as before.
 static int _ms_rt_hc_prio = -1;                       // -1: not read yet
 static __thread int _ms_rt_cur = -1;                  // this worker's class: -1 unknown, 0 SCHED_OTHER, 1 SCHED_FIFO
 // LF_MS_RT_HC_HOLD=1 (A4l): with LF_MS_RT_HC_PRIO, a worker that switched to SCHED_FIFO keeps it for the rest of the
@@ -813,8 +885,10 @@ static void _ms_link_init(void) {
   if (_ms_env_set("LF_MS_DECISION_LOG")) {
     _ms_decision_log = fopen(decision_path, "w");
     if (_ms_decision_log == NULL) _ms_link_fatal("cannot open LF_MS_DECISION_LOG", decision_path);
-    // One flush per run in the usual case: a write under _ms_lock stalls every worker.
-    setvbuf(_ms_decision_log, NULL, _IOFBF, 1 << 22);
+    const char* async = getenv("LF_MS_REC_ASYNC");
+    if ((async == NULL || strcmp(async, "0") != 0) && !_ms_rec_start(_ms_decision_log)) {
+      _ms_link_fatal("cannot start the writer of LF_MS_DECISION_LOG", decision_path);
+    }
   }
   if (_ms_env_set("LF_MS_REPLAY_X")) {
     if (!_ms_env_set("LF_MS_REPLAY_D")) _ms_link_fatal("LF_MS_REPLAY_X needs LF_MS_REPLAY_D", NULL);
@@ -1555,11 +1629,20 @@ void ms_shutdown(void) {
             _ms_replay_x.seen, _ms_replay_x.count, _ms_replay_x.unexpected);
   }
   if (_ms_decision_log != NULL) {
-    if (!_ms_link_failed) {
+    // No E line after a dropped line: G, S, C and M lines have no count that would show the loss.
+    if (!_ms_link_failed && _ms_rec_lost == 0) {
       _ms_rec("E,%lld,%lld,%lld\n", _ms_decision_d_count, _ms_decision_x_count,
               _ms_ctrl_pending ? _ms_ctrl_pending_seq : -1LL);
     }
-    fclose(_ms_decision_log);
+    if (_ms_rec_ring != NULL) {
+      __atomic_store_n(&_ms_rec_stop, 1, __ATOMIC_RELEASE);
+      pthread_join(_ms_rec_thread, NULL);
+      fprintf(stderr, "event=record_summary lost=%lu max_used=%u of %u\n", _ms_rec_lost, _ms_rec_max, MS_REC_RING_BYTES);
+      free(_ms_rec_ring);
+      _ms_rec_ring = NULL;
+    }
+    const bool bad = ferror(_ms_decision_log) != 0;
+    if (fclose(_ms_decision_log) != 0 || bad) fprintf(stderr, "master_scheduler: write error in LF_MS_DECISION_LOG\n");
     _ms_decision_log = NULL;
   }
 
@@ -1905,6 +1988,32 @@ long long ms_pick_next(
     return -1;
 }
 
+static void _ms_rt_hc_prio_read(void) {
+  if (_ms_rt_hc_prio >= 0) return;
+  const char* rp = getenv("LF_MS_RT_HC_PRIO");
+  int p = (rp != NULL && rp[0] != '\0') ? atoi(rp) : 0;
+  _ms_rt_hc_prio = (p >= 1 && p <= 99) ? p : 0;
+}
+
+void ms_worker_start(int env_id) {
+  const char* early = getenv("LF_MS_RT_HC_EARLY");
+  if (!_ms_enabled || (early != NULL && strcmp(early, "0") == 0)) return;
+  _ms_lock_take();
+  _ms_rt_hc_prio_read();
+  const int prio = _ms_rt_hc_prio;
+  bool lc = false;
+  for (int i = 0; i < _ms_reaction_policy_count; i++) {
+    if (_ms_reaction_policies[i].env_id == env_id && _ms_reaction_policies[i].criticality == MS_CRIT_LOW) lc = true;
+  }
+  pthread_mutex_unlock(&_ms_lock);
+  if (prio <= 0 || lc) return;
+  struct sched_param sp;
+  memset(&sp, 0, sizeof sp);
+  sp.sched_priority = prio;
+  // On a failure, ms_on_reaction_start tries again at the first reaction and warns.
+  if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) == 0) _ms_rt_cur = 1;
+}
+
 void ms_on_reaction_start(
     int env_id,
     int worker_id,
@@ -1915,11 +2024,7 @@ void ms_on_reaction_start(
 
     int found = 0;
     long long last_pick = -1;
-    if (_ms_rt_hc_prio < 0) {
-      const char* rp = getenv("LF_MS_RT_HC_PRIO");
-      int p = (rp != NULL && rp[0] != '\0') ? atoi(rp) : 0;
-      _ms_rt_hc_prio = (p >= 1 && p <= 99) ? p : 0;
-    }
+    _ms_rt_hc_prio_read();
     if (_ms_rt_hc_hold < 0) _ms_rt_hc_hold = _ms_is_true(getenv("LF_MS_RT_HC_HOLD")) ? 1 : 0;
     if (_ms_pin_n < 0) {
       int n = 0;
